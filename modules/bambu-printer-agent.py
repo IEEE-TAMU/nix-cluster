@@ -47,9 +47,14 @@ MQTT_REFRESH_SECONDS = int(os.environ.get("MQTT_REFRESH_SECONDS", "30"))
 COMMAND_TIMEOUT_SECONDS = int(os.environ.get("COMMAND_TIMEOUT_SECONDS", "15"))
 PRINT_URL_SCHEME = os.environ.get("PRINT_URL_SCHEME", "ftp:///")
 SUPPORTED_MODELS = {"N6"}  # Bambu Lab X2D
-# X2D raises this hidden camera warning at every boot; Bambu Studio does not
-# show it. Keep the Discord status focused on actionable faults.
-HIDDEN_HMS = {"0500_0600_0002_0070"}
+# X2D reports these internal warnings persistently; Bambu Studio and Handy
+# hide them and they do not indicate a fault. Keep the status focused on
+# actionable faults.
+HIDDEN_HMS = {
+    "0500_0100_0002_000B",
+    "0500_0600_0002_0070",
+    "0503_0000_0003_0027",
+}
 
 _sequence_lock = threading.Lock()
 _sequence_id = int(time.time()) % 100000
