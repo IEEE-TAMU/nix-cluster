@@ -9,6 +9,7 @@
       self.modules.nixos.wyse
       self.modules.nixos.printing
       self.modules.nixos.bambu-printer
+      self.modules.nixos.lounge-presence
       self.modules.nixos.wifi-ap
       (
         { config, ... }:
@@ -22,6 +23,9 @@
           sops.secrets.wifi_ap_password = { };
           sops.secrets.bambu_x2d_access_code = {
             owner = "bambu-printer";
+          };
+          sops.secrets.officer_status_api_key = {
+            owner = "lounge-presence";
           };
           ieee-tamu.wifi-ap = {
             enable = true;
@@ -59,6 +63,13 @@
           ieee-tamu.bambu-printer = {
             enable = true;
             accessCodeFile = config.sops.secrets.bambu_x2d_access_code.path;
+          };
+
+          # ESP32 light sensor connected by USB to this host.
+          ieee-tamu.lounge-presence = {
+            enable = true;
+            usbPath = "pci-0000:00:15.0-usb-0:1.3:1.0";
+            tokenFile = config.sops.secrets.officer_status_api_key.path;
           };
         }
       )

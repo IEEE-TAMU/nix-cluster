@@ -82,6 +82,45 @@ Finished tracks are pruned from mpv's playlist on the next control/status call, 
 
 Spotify links are not supported yet. Only YouTube, YouTube Music, SoundCloud, and Bandcamp URLs (plus free-text search) are accepted. YouTube playlists are expanded up to `ieee-tamu.lounge-music.maxQueueLength` entries (25 by default). yt-dlp is pinned to the `visionos` player client because YouTube's default TVHTML5 URLs return 403 for some videos.
 
+## Lounge officer presence
+
+An ESP32 with an LM393 light sensor is connected by USB to `ieee-tamu-5B` (CP2102
+adapter, USB path `1-1.3`). The ESP32 has no Wi-Fi or HTTP code; it prints presence
+lines on its serial port:
+
+```text
+PRESENCE:PRESENT
+PRESENCE:EMPTY
+```
+
+The `lounge-presence` service reads the serial line and posts to the Discord bot
+at `http://192.168.1.10/officer-status` with the bearer key from
+`hosts/secrets.yaml` (`officer_status_api_key`). The bot keeps one embed updated
+in `#officer-hours` and marks the sensor offline after 90 seconds without a
+heartbeat.
+
+A udev rule creates `/dev/lounge-presence` and sets its group:
+
+```udev
+SUBSYSTEM=="tty", ENV{ID_PATH}=="pci-0000:00:15.0-usb-0:1.3:1.0", SYMLINK+="lounge-presence", GROUP="lounge-presence", MODE="0660"
+```
+
+The rule pins the physical USB port so another CP2102 cannot be mistaken for the
+sensor. If the ESP32 is moved to a different port, update `ieee-tamu.lounge-presence.usbPath`
+in `hosts/ieee-tamu-5B.nix`. If the serial device is missing, the service retries
+every 5 seconds and the Discord embed goes offline.
+
+Useful commands on the host:
+
+```bash
+systemctl status lounge-presence
+journalctl -u lounge-presence -f
+ls -l /dev/lounge-presence
+```
+
+The ESP32 firmware and wiring notes are in
+`discord/firmware/lounge-light-sensor`.
+
 ## Printing
 
 `ieee-tamu-5B` also runs CUPS for the Brother MFC-7360N in the officer lounge. The printer is network-attached at `192.168.1.38` (`lpd://192.168.1.38/binary_p1`). The Discord bot talks to a small HTTP API rather than CUPS directly:
