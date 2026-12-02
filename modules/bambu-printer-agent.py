@@ -52,6 +52,7 @@ SUPPORTED_MODELS = {"N6"}  # Bambu Lab X2D
 # actionable faults.
 HIDDEN_HMS = {
     "0500_0100_0002_000B",
+    "0500_0200_0003_000A",
     "0500_0600_0002_0070",
     "0503_0000_0003_0027",
 }
