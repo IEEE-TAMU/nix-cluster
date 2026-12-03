@@ -24,6 +24,10 @@ reload = flip the whole stack once about the vertical/long edge
 The reload motion is the same for long-edge and short-edge. The software
 rotation is the only difference.
 
+Odd page counts are handled automatically: the agent inserts a blank back in the
+correct position so the last sheet keeps its blank back and the other sheets stay
+paired.
+
 ## Prerequisites
 
 1. Enable calibration overrides temporarily:
