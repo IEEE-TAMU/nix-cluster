@@ -144,6 +144,39 @@ curl -s http://localhost:8788/health
 
 The control API is unauthenticated unless `ieee-tamu.printing.tokenFile` is set (for example to a sops-nix secret containing a bearer token). Keep port 8788 on the trusted campus LAN. To enable auth, add a sops secret on the node, point `ieee-tamu.printing.tokenFile` at `config.sops.secrets.<name>.path`, and set the same value as `PRINT_AGENT_TOKEN` in `cluster-infra/secrets/discord.yaml`.
 
+### Virtual duplex
+
+The printer has no hardware duplexer, so the agent supports manual whole-stack duplex:
+
+1. Print all front sides as one stack.
+2. Remove the entire stack; do not sort or remove sheets.
+3. Flip the whole stack over once about the vertical/long edge and put it in the main paper tray.
+4. Continue the job; the agent prints all back sides.
+
+The same reload motion is used for long-edge and short-edge binding. The agent rotates the back pages in software; clients only choose the binding mode and press Continue. Virtual duplex currently accepts PDF only and one copy per job.
+
+Configuration lives under `ieee-tamu.printing.virtualDuplex`:
+
+- `frontOrder` / `backOrder` — page ordering for each pass
+- `longEdgeBackRotation` / `shortEdgeBackRotation` — `0` or `180`
+- `maxPages`, `reloadTimeoutSeconds`, `settleSeconds`
+- `calibration` — allow per-request `frontOrder`, `backOrder`, and `backRotation` overrides for physical calibration
+
+The agent pauses the physical queue while waiting for the reload so other jobs cannot print onto the reloaded stack. It rejects new print jobs while a manual duplex job is active.
+
+See `calibration/README.md` for the physical calibration procedure and the
+provided 4-page/5-page test documents.
+
+Useful endpoints:
+
+```bash
+curl -s http://localhost:8788/duplex/config
+curl -s -X POST 'http://localhost:8788/print?filename=test.pdf&duplex=long-edge' \
+  -H 'Content-Type: application/pdf' --data-binary @test.pdf
+curl -s -X POST http://localhost:8788/duplex/continue \
+  -H 'Content-Type: application/json' -d '{"jobId":"duplex_..."}'
+```
+
 ## 3D printing
 
 `ieee-tamu-5B` runs a control API for the Bambu Lab X2D in the officer lounge at `192.168.1.66`. The Discord bot talks to it instead of speaking Bambu's LAN protocols directly:

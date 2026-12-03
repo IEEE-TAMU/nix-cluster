@@ -5,9 +5,14 @@ import hmac
 import json
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import urllib.parse
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PRINTER_NAME = os.environ.get("PRINTER_NAME", "Brother_MFC-7360N")
@@ -23,8 +28,60 @@ DEFAULT_LP_OPTIONS = [
 ]
 PAGE_RANGE_RE = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+-\d+$")
+DUPLEX_JOB_ID_RE = re.compile(r"^duplex_[A-Za-z0-9_-]+$")
 MAX_FILENAME_LENGTH = 120
 MAX_JSON_BYTES = 65536
+
+DUPLEX_ENABLED = os.environ.get("DUPLEX_ENABLED", "1") == "1"
+DUPLEX_STATE_DIR = os.environ.get(
+    "DUPLEX_STATE_DIR", "/var/lib/print-agent/duplex"
+)
+DUPLEX_FRONT_ORDER = os.environ.get("DUPLEX_FRONT_ORDER", "ascending")
+DUPLEX_BACK_ORDER = os.environ.get("DUPLEX_BACK_ORDER", "descending")
+DUPLEX_MAX_PAGES = int(os.environ.get("DUPLEX_MAX_PAGES", "200"))
+DUPLEX_RELOAD_TIMEOUT_SECONDS = int(
+    os.environ.get("DUPLEX_RELOAD_TIMEOUT_SECONDS", "900")
+)
+DUPLEX_SETTLE_SECONDS = int(os.environ.get("DUPLEX_SETTLE_SECONDS", "10"))
+DUPLEX_CALIBRATION = os.environ.get("DUPLEX_CALIBRATION", "0") == "1"
+DUPLEX_RELOAD_INSTRUCTIONS = os.environ.get(
+    "DUPLEX_RELOAD_INSTRUCTIONS",
+    (
+        "Wait until the printed stack stops moving, then take the entire stack "
+        "out of the output tray. Do not sort, fan, or remove sheets. Flip the "
+        "whole stack over once about the vertical/long edge, like turning a "
+        "page, and place it in the main paper tray. Then press Continue."
+    ),
+)
+DUPLEX_ANIMATION = "stack-flip"
+DUPLEX_MODES = {
+    "long-edge": {
+        "label": "Long edge (book)",
+        "rotation": int(os.environ.get("DUPLEX_LONG_EDGE_ROTATION", "0")),
+    },
+    "short-edge": {
+        "label": "Short edge (tablet)",
+        "rotation": int(os.environ.get("DUPLEX_SHORT_EDGE_ROTATION", "180")),
+    },
+}
+if DUPLEX_FRONT_ORDER not in {"ascending", "descending"}:
+    raise SystemExit("DUPLEX_FRONT_ORDER must be ascending or descending")
+if DUPLEX_BACK_ORDER not in {"ascending", "descending"}:
+    raise SystemExit("DUPLEX_BACK_ORDER must be ascending or descending")
+for mode_name, mode in DUPLEX_MODES.items():
+    if mode["rotation"] not in (0, 180):
+        raise SystemExit(
+            f"DUPLEX_{mode_name.upper().replace('-', '_')}_ROTATION "
+            "must be 0 or 180"
+        )
+TERMINAL_STATES = {"completed", "cancelled", "failed", "expired"}
+TERMINAL_RETENTION_SECONDS = int(
+    os.environ.get("DUPLEX_RETENTION_SECONDS", "3600")
+)
+
+_state_lock = threading.RLock()
+_duplex_jobs = {}
+_watchers = set()
 
 
 class AgentError(RuntimeError):
@@ -33,6 +90,10 @@ class AgentError(RuntimeError):
 
 class BadRequest(ValueError):
     """Raised for invalid client input."""
+
+
+class Conflict(RuntimeError):
+    """Raised when the printer is busy with another duplex job."""
 
 
 def load_token():
@@ -54,6 +115,12 @@ def load_token():
 
 
 TOKEN = load_token()
+
+
+def now_iso(timestamp):
+    if not timestamp:
+        return None
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
 
 
 def run_command(args, timeout=60):
@@ -103,6 +170,60 @@ def printer_status():
     }
 
 
+def active_cups_job_ids():
+    output = run_command(
+        ["lpstat", "-W", "not-completed", "-o", PRINTER_NAME],
+        timeout=10,
+    )
+    return {
+        line.split()[0]
+        for line in output.splitlines()
+        if line.strip()
+    }
+
+
+def completed_cups_alerts(job_id):
+    output = run_command(
+        ["lpstat", "-l", "-W", "completed", "-o", PRINTER_NAME],
+        timeout=10,
+    )
+    current = None
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        if not line.startswith((" ", "\t")):
+            parts = line.split()
+            current = parts[0] if parts else None
+            continue
+        if current != job_id:
+            continue
+        stripped = line.strip()
+        if stripped.lower().startswith("alerts:"):
+            return stripped.split(":", 1)[1].strip().lower()
+    return None
+
+
+def cups_job_state(job_id):
+    try:
+        active = active_cups_job_ids()
+    except AgentError:
+        return "unknown"
+
+    if job_id in active:
+        return "active"
+
+    try:
+        alerts = completed_cups_alerts(job_id)
+    except AgentError:
+        return "unknown"
+
+    if alerts is None:
+        return "missing"
+    if "job-completed-successfully" in alerts:
+        return "completed"
+    return "failed"
+
+
 def queued_jobs():
     try:
         output = run_command(
@@ -117,7 +238,7 @@ def queued_jobs():
         parts = line.split()
         if not parts:
             continue
-        job = {"id": parts[0]}
+        job = {"id": parts[0], "kind": "cups", "state": "queued"}
         if len(parts) > 1:
             job["owner"] = parts[1]
         if len(parts) > 2:
@@ -170,16 +291,652 @@ def parse_copies(value):
     return copies
 
 
-def status():
+def parse_duplex(value):
+    value = (value or "").strip().lower()
+    if value in {"", "none", "off"}:
+        return None
+    if value not in DUPLEX_MODES:
+        raise BadRequest("'duplex' must be long-edge, short-edge, or none.")
+    if not DUPLEX_ENABLED:
+        raise BadRequest("Virtual duplex is not enabled.")
+    return value
+
+
+def calibration_choice(query, name, default, allowed):
+    if not DUPLEX_CALIBRATION:
+        return default
+    raw = (query.get(name) or [""])[0].strip().lower()
+    if not raw:
+        return default
+    if raw not in allowed:
+        raise BadRequest(f"'{name}' must be one of {', '.join(allowed)}.")
+    return raw
+
+
+def calibration_rotation(query, name, default):
+    if not DUPLEX_CALIBRATION:
+        return default
+    raw = (query.get(name) or [""])[0].strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise BadRequest(f"'{name}' must be 0 or 180.") from error
+    if value not in (0, 180):
+        raise BadRequest(f"'{name}' must be 0 or 180.")
+    return value
+
+
+def qpdf_page_count(path):
+    try:
+        return int(run_command(["qpdf", "--show-npages", path], timeout=60))
+    except (ValueError, AgentError) as error:
+        raise AgentError(f"could not read PDF page count: {error}") from error
+
+
+def qpdf_extract(source, indices, output):
+    page_arg = ",".join(str(index) for index in indices)
+    run_command(
+        ["qpdf", "--empty", "--pages", source, page_arg, "--", output],
+        timeout=60,
+    )
+
+
+def qpdf_extract_range(source, pages, output):
+    run_command(
+        ["qpdf", "--empty", "--pages", source, pages, "--", output],
+        timeout=60,
+    )
+
+
+def qpdf_merge(output, parts):
+    args = ["qpdf", "--empty", "--pages"]
+    for path, page_range in parts:
+        args.extend([path, page_range])
+    args.extend(["--", output])
+    run_command(args, timeout=60)
+
+
+def make_blank_pdf(path):
+    postscript = path + ".ps"
+    try:
+        with open(postscript, "w", encoding="utf-8") as file:
+            file.write(
+                "%!PS\n"
+                "<< /PageSize [612 792] >> setpagedevice\n"
+                "showpage\n"
+            )
+        run_command(
+            [
+                "gs",
+                "-q",
+                "-dNOPAUSE",
+                "-dBATCH",
+                "-sDEVICE=pdfwrite",
+                f"-sOutputFile={path}",
+                postscript,
+            ],
+            timeout=30,
+        )
+    finally:
+        try:
+            os.unlink(postscript)
+        except FileNotFoundError:
+            pass
+
+
+def qpdf_rotate(path, rotation):
+    if rotation % 360 == 0:
+        return
+    run_command(
+        ["qpdf", path, f"--rotate=+{rotation}:1-z", "--replace-input"],
+        timeout=60,
+    )
+
+
+def lp_submit(path, title, extra_options=None, copies=1):
+    args = ["lp", "-d", PRINTER_NAME, "-n", str(copies), "-t", title]
+    for option in DEFAULT_LP_OPTIONS:
+        args.extend(["-o", option])
+    for option in extra_options or []:
+        args.extend(["-o", option])
+    args.append(path)
+    output = run_command(args, timeout=60)
+    match = re.search(r"request id is (\S+)", output)
+    return match.group(1) if match else None
+
+
+def save_job(job):
+    metadata = {
+        key: value
+        for key, value in job.items()
+        if key not in {"directory", "backPdf"}
+    }
+    directory = job["directory"]
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(
+        dir=directory, prefix=".meta-", suffix=".json"
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            json.dump(metadata, file, indent=2, sort_keys=True)
+            file.write("\n")
+        os.replace(temporary, os.path.join(directory, "meta.json"))
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def public_job(job):
+    can_continue = job.get("state") == "awaiting-reload"
+    actions = []
+    if can_continue:
+        actions.append(
+            {"action": "continue", "label": "Continue after reload"}
+        )
     return {
-        "ok": True,
-        "printer": printer_status(),
-        "jobs": queued_jobs(),
+        "id": job["id"],
+        "kind": "duplex",
+        "title": job.get("title"),
+        "filename": job.get("filename"),
+        "owner": job.get("owner", "print-agent"),
+        "state": job.get("state"),
+        "phase": job.get("phase"),
+        "binding": job.get("binding"),
+        "frontOrder": job.get("frontOrder"),
+        "backOrder": job.get("backOrder"),
+        "backRotation": job.get("backRotation"),
+        "pageCount": job.get("pageCount"),
+        "sheetCount": job.get("sheetCount"),
+        "canContinue": can_continue,
+        "instructions": job.get("instructions"),
+        "animation": job.get("animation"),
+        "actions": actions,
+        "frontJobId": job.get("frontJobId"),
+        "backJobId": job.get("backJobId"),
+        "createdAt": now_iso(job.get("createdAt")),
+        "expiresAt": now_iso(job.get("expiresAt")),
+        "error": job.get("error"),
     }
 
 
+def duplex_capabilities():
+    if not DUPLEX_ENABLED:
+        return {
+            "supported": False,
+            "maxPages": 0,
+            "copies": 0,
+            "animation": DUPLEX_ANIMATION,
+            "modes": [],
+        }
+    return {
+        "supported": True,
+        "maxPages": DUPLEX_MAX_PAGES,
+        "copies": 1,
+        "animation": DUPLEX_ANIMATION,
+        "modes": [
+            {"id": key, "label": value["label"]}
+            for key, value in DUPLEX_MODES.items()
+        ],
+    }
+
+
+def status():
+    with _state_lock:
+        duplex_jobs = [
+            public_job(job)
+            for job in _duplex_jobs.values()
+            if job["state"] not in TERMINAL_STATES
+        ]
+        duplex_cups_ids = {
+            cups_id
+            for job in _duplex_jobs.values()
+            for cups_id in (job.get("frontJobId"), job.get("backJobId"))
+            if cups_id
+        }
+        awaiting = any(
+            job["state"] == "awaiting-reload"
+            for job in _duplex_jobs.values()
+        )
+        printing_front = any(
+            job["state"] == "printing-front"
+            for job in _duplex_jobs.values()
+        )
+        printing_back = any(
+            job["state"] == "printing-back"
+            for job in _duplex_jobs.values()
+        )
+
+    printer = printer_status()
+    if awaiting:
+        printer["state"] = "awaiting-reload"
+        printer["message"] = DUPLEX_RELOAD_INSTRUCTIONS
+    elif printing_front:
+        printer["state"] = "printing"
+        printer["message"] = "Printing front sides."
+    elif printing_back:
+        printer["state"] = "printing"
+        printer["message"] = "Printing back sides."
+
+    regular_jobs = [
+        job for job in queued_jobs() if job["id"] not in duplex_cups_ids
+    ]
+
+    return {
+        "ok": True,
+        "printer": printer,
+        "jobs": duplex_jobs + regular_jobs,
+        "duplex": duplex_capabilities(),
+        "limits": {
+            "maxFileBytes": MAX_FILE_BYTES,
+            "maxCopies": MAX_COPIES,
+            "maxDuplexPages": DUPLEX_MAX_PAGES,
+        },
+    }
+
+
+def pause_printer(job):
+    if job.get("pausedPrinter"):
+        return
+    run_command(["cupsdisable", PRINTER_NAME], timeout=10)
+    job["pausedPrinter"] = True
+
+
+def resume_printer(job):
+    if not job.get("pausedPrinter"):
+        return
+    run_command(["cupsenable", PRINTER_NAME], timeout=10)
+    job["pausedPrinter"] = False
+
+
+def cleanup_job_files(job):
+    try:
+        os.unlink(job["backPdf"])
+    except FileNotFoundError:
+        pass
+    except KeyError:
+        pass
+
+
+def finish_job(job_id, state, error=None):
+    with _state_lock:
+        job = _duplex_jobs.get(job_id)
+        if not job or job["state"] in TERMINAL_STATES:
+            return
+        job["state"] = state
+        job["phase"] = None
+        job["error"] = error
+        job["updatedAt"] = time.time()
+        job["updatedAtEpoch"] = job["updatedAt"]
+        try:
+            resume_printer(job)
+        except AgentError as resume_error:
+            job["error"] = (
+                f"{error}; could not resume printer: {resume_error}"
+                if error
+                else f"could not resume printer: {resume_error}"
+            )
+        cleanup_job_files(job)
+        save_job(job)
+    print(f"print-agent: duplex job {job_id} {state}: {job.get('error') or ''}", flush=True)
+
+
+def fail_job(job_id, error):
+    finish_job(job_id, "failed", error)
+
+
+def expire_job(job_id):
+    finish_job(job_id, "expired", "Reload timed out.")
+
+
+def on_front_complete(job_id):
+    with _state_lock:
+        job = _duplex_jobs.get(job_id)
+        if not job or job["state"] != "printing-front":
+            return
+        job["state"] = "awaiting-reload"
+        job["phase"] = "front"
+        job["instructions"] = DUPLEX_RELOAD_INSTRUCTIONS
+        job["animation"] = DUPLEX_ANIMATION
+        job["updatedAt"] = time.time()
+        job["updatedAtEpoch"] = job["updatedAt"]
+        job["expiresAt"] = time.time() + DUPLEX_RELOAD_TIMEOUT_SECONDS
+        job["error"] = None
+        try:
+            pause_printer(job)
+        except AgentError as error:
+            job["error"] = f"could not pause printer: {error}"
+        save_job(job)
+    print(f"print-agent: duplex job {job_id} waiting for reload", flush=True)
+
+
+def on_back_complete(job_id):
+    finish_job(job_id, "completed")
+
+
+def start_watcher(job_id):
+    with _state_lock:
+        if job_id in _watchers:
+            return
+        _watchers.add(job_id)
+    thread = threading.Thread(
+        target=watch_job, args=(job_id,), daemon=True
+    )
+    thread.start()
+
+
+def watch_job(job_id):
+    missing = 0
+    try:
+        while True:
+            with _state_lock:
+                job = _duplex_jobs.get(job_id)
+                if not job or job["state"] in TERMINAL_STATES:
+                    return
+                state = job["state"]
+                expires_at = job.get("expiresAt")
+
+            if state == "awaiting-reload":
+                with _state_lock:
+                    try:
+                        pause_printer(job)
+                    except AgentError as error:
+                        job["error"] = f"could not pause printer: {error}"
+                        save_job(job)
+                    if expires_at and time.time() >= expires_at:
+                        expire_job(job_id)
+                        return
+                time.sleep(2)
+                continue
+
+            cups_id = (
+                job.get("frontJobId")
+                if state == "printing-front"
+                else job.get("backJobId")
+            )
+            if not cups_id:
+                fail_job(job_id, "missing CUPS job id")
+                return
+
+            result = cups_job_state(cups_id)
+            if result == "completed":
+                if state == "printing-front":
+                    with _state_lock:
+                        try:
+                            pause_printer(job)
+                        except AgentError as error:
+                            job["error"] = f"could not pause printer: {error}"
+                            save_job(job)
+                    if DUPLEX_SETTLE_SECONDS > 0:
+                        time.sleep(DUPLEX_SETTLE_SECONDS)
+                    on_front_complete(job_id)
+                else:
+                    on_back_complete(job_id)
+                return
+            if result == "failed":
+                fail_job(job_id, "CUPS reported the job failed.")
+                return
+            if result == "missing":
+                missing += 1
+                if missing >= 3:
+                    fail_job(job_id, "CUPS job disappeared.")
+                    return
+            else:
+                missing = 0
+                if state == "printing-back" and job.get("pausedPrinter"):
+                    with _state_lock:
+                        try:
+                            resume_printer(job)
+                        except AgentError as error:
+                            job["error"] = f"could not resume printer: {error}"
+                            save_job(job)
+            time.sleep(2)
+    finally:
+        with _state_lock:
+            _watchers.discard(job_id)
+
+
+def cleanup_terminal_jobs():
+    now = time.time()
+    with _state_lock:
+        expired = [
+            job_id
+            for job_id, job in _duplex_jobs.items()
+            if job["state"] in TERMINAL_STATES
+            and now - job.get("updatedAtEpoch", now)
+            > TERMINAL_RETENTION_SECONDS
+        ]
+        for job_id in expired:
+            job = _duplex_jobs.pop(job_id)
+            shutil.rmtree(job["directory"], ignore_errors=True)
+
+
+def cleanup_loop():
+    while True:
+        try:
+            cleanup_terminal_jobs()
+        except Exception as error:
+            print(f"print-agent: cleanup failed: {error}", flush=True)
+        time.sleep(60)
+
+
+def cancel_duplex_job(job_id):
+    with _state_lock:
+        job = _duplex_jobs.get(job_id)
+        if not job:
+            raise BadRequest("That duplex job does not exist.")
+        if job["state"] in TERMINAL_STATES:
+            return public_job(job)
+        cups_ids = [
+            cups_id
+            for cups_id in (job.get("frontJobId"), job.get("backJobId"))
+            if cups_id
+        ]
+        job["state"] = "cancelled"
+        job["phase"] = None
+        job["error"] = "Cancelled."
+        job["updatedAt"] = time.time()
+        job["updatedAtEpoch"] = job["updatedAt"]
+        try:
+            resume_printer(job)
+        except AgentError as error:
+            job["error"] = f"Cancelled; could not resume printer: {error}"
+        cleanup_job_files(job)
+        save_job(job)
+        result = public_job(job)
+
+    for cups_id in cups_ids:
+        try:
+            run_command(["cancel", cups_id], timeout=15)
+        except AgentError:
+            pass
+    print(f"print-agent: cancelled duplex job {job_id}", flush=True)
+    return result
+
+
+def load_jobs():
+    if not DUPLEX_ENABLED:
+        return
+    os.makedirs(DUPLEX_STATE_DIR, mode=0o700, exist_ok=True)
+    for name in os.listdir(DUPLEX_STATE_DIR):
+        directory = os.path.join(DUPLEX_STATE_DIR, name)
+        if not os.path.isdir(directory):
+            continue
+        metadata_path = os.path.join(directory, "meta.json")
+        try:
+            with open(metadata_path, "r", encoding="utf-8") as file:
+                job = json.load(file)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not job.get("id"):
+            continue
+        job["directory"] = directory
+        job["backPdf"] = os.path.join(directory, "back.pdf")
+        if job.get("state") in TERMINAL_STATES:
+            with _state_lock:
+                _duplex_jobs[job["id"]] = job
+            continue
+        if job.get("state") not in {
+            "printing-front",
+            "awaiting-reload",
+            "printing-back",
+        }:
+            job["state"] = "failed"
+            job["error"] = "Interrupted by agent restart."
+            job["updatedAt"] = time.time()
+            job["updatedAtEpoch"] = job["updatedAt"]
+            save_job(job)
+            continue
+        with _state_lock:
+            _duplex_jobs[job["id"]] = job
+        start_watcher(job["id"])
+
+
+def create_duplex_job(source, filename, pages, binding, overrides):
+    selected_source = source
+    selected_temp = None
+    if pages:
+        handle, selected_temp = tempfile.mkstemp(
+            prefix="selected-", suffix=".pdf"
+        )
+        os.close(handle)
+        try:
+            qpdf_extract_range(source, pages, selected_temp)
+        except AgentError as error:
+            raise BadRequest(f"Invalid page range: {error}") from error
+        selected_source = selected_temp
+
+    try:
+        page_count = qpdf_page_count(selected_source)
+        if page_count < 1:
+            raise BadRequest("The selected page range is empty.")
+        if page_count > DUPLEX_MAX_PAGES:
+            raise BadRequest(
+                f"Virtual duplex is limited to {DUPLEX_MAX_PAGES} pages."
+            )
+
+        if page_count == 1:
+            job_id = lp_submit(selected_source, filename)
+            return {
+                "ok": True,
+                "kind": "single",
+                "jobId": job_id,
+                "printer": PRINTER_NAME,
+                "filename": filename,
+                "copies": 1,
+                "pages": pages or None,
+                "pageCount": 1,
+                "sheetCount": 1,
+                "duplex": None,
+            }
+
+        front_order = overrides.get("frontOrder") or DUPLEX_FRONT_ORDER
+        back_order = overrides.get("backOrder") or DUPLEX_BACK_ORDER
+        rotation = overrides.get("backRotation")
+        if rotation is None:
+            rotation = DUPLEX_MODES[binding]["rotation"]
+
+        front_pages = list(range(1, page_count + 1, 2))
+        back_pages = list(range(2, page_count + 1, 2))
+        if front_order == "descending":
+            front_pages.reverse()
+        if back_order == "descending":
+            back_pages.reverse()
+
+        token = secrets.token_urlsafe(18)
+        job_id = f"duplex_{token}"
+        directory = os.path.join(DUPLEX_STATE_DIR, token)
+        os.makedirs(directory, mode=0o700, exist_ok=False)
+        front_pdf = os.path.join(directory, "front.pdf")
+        back_pdf = os.path.join(directory, "back.pdf")
+
+        try:
+            qpdf_extract(selected_source, front_pages, front_pdf)
+            qpdf_extract(selected_source, back_pages, back_pdf)
+            if page_count % 2 == 1:
+                blank_pdf = os.path.join(directory, "blank.pdf")
+                combined_pdf = os.path.join(directory, "back-combined.pdf")
+                make_blank_pdf(blank_pdf)
+                if back_order == "descending":
+                    qpdf_merge(
+                        combined_pdf,
+                        [(blank_pdf, "1"), (back_pdf, "1-z")],
+                    )
+                else:
+                    qpdf_merge(
+                        combined_pdf,
+                        [(back_pdf, "1-z"), (blank_pdf, "1")],
+                    )
+                os.replace(combined_pdf, back_pdf)
+                try:
+                    os.unlink(blank_pdf)
+                except FileNotFoundError:
+                    pass
+            qpdf_rotate(back_pdf, rotation)
+
+            now = time.time()
+            job = {
+                "id": job_id,
+                "kind": "duplex",
+                "title": filename,
+                "filename": filename,
+                "owner": "print-agent",
+                "state": "printing-front",
+                "phase": "front",
+                "binding": binding,
+                "frontOrder": front_order,
+                "backOrder": back_order,
+                "backRotation": rotation,
+                "pageCount": page_count,
+                "sheetCount": (page_count + 1) // 2,
+                "createdAt": now,
+                "updatedAt": now,
+                "updatedAtEpoch": now,
+                "expiresAt": None,
+                "frontJobId": None,
+                "backJobId": None,
+                "pausedPrinter": False,
+                "instructions": None,
+                "animation": DUPLEX_ANIMATION,
+                "error": None,
+                "directory": directory,
+                "backPdf": back_pdf,
+            }
+
+            front_job_id = lp_submit(front_pdf, f"{filename} [front]")
+            job["frontJobId"] = front_job_id
+            save_job(job)
+            with _state_lock:
+                _duplex_jobs[job_id] = job
+            start_watcher(job_id)
+            try:
+                os.unlink(front_pdf)
+            except FileNotFoundError:
+                pass
+
+            print(
+                f"print-agent: queued duplex {filename!r} "
+                f"({page_count} pages, {job['sheetCount']} sheets) "
+                f"as {job_id} front={front_job_id}",
+                flush=True,
+            )
+            return public_job(job)
+        except Exception:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+    finally:
+        if selected_temp:
+            try:
+                os.unlink(selected_temp)
+            except FileNotFoundError:
+                pass
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "print-agent/0.1"
+    server_version = "print-agent/0.2"
 
     def log_message(self, fmt, *args):
         print(f"{self.address_string()} - {fmt % args}", flush=True)
@@ -243,6 +1000,28 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/status":
             self.send_json(200, status())
             return
+        if path == "/duplex/config":
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "duplex": duplex_capabilities(),
+                    "settings": {
+                        "frontOrder": DUPLEX_FRONT_ORDER,
+                        "backOrder": DUPLEX_BACK_ORDER,
+                        "longEdgeBackRotation": DUPLEX_MODES["long-edge"][
+                            "rotation"
+                        ],
+                        "shortEdgeBackRotation": DUPLEX_MODES["short-edge"][
+                            "rotation"
+                        ],
+                        "reloadTimeoutSeconds": DUPLEX_RELOAD_TIMEOUT_SECONDS,
+                        "maxPages": DUPLEX_MAX_PAGES,
+                        "calibration": DUPLEX_CALIBRATION,
+                    },
+                },
+            )
+            return
         self.send_json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
@@ -253,12 +1032,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/print":
                 self.handle_print()
+            elif path == "/duplex/continue":
+                self.handle_duplex_continue()
             elif path == "/cancel":
                 self.handle_cancel()
             else:
                 self.send_json(404, {"ok": False, "error": "not found"})
         except BadRequest as error:
             self.send_json(400, {"ok": False, "error": str(error)})
+        except Conflict as error:
+            self.send_json(409, {"ok": False, "error": str(error)})
         except AgentError as error:
             self.send_json(503, {"ok": False, "error": str(error)})
 
@@ -267,39 +1050,90 @@ class Handler(BaseHTTPRequestHandler):
         filename = safe_filename((query.get("filename") or [""])[0], "print")
         copies = parse_copies((query.get("copies") or ["1"])[0])
         pages = (query.get("pages") or [""])[0].strip()
+        duplex = parse_duplex((query.get("duplex") or [""])[0])
         if pages and not PAGE_RANGE_RE.fullmatch(pages):
             raise BadRequest("'pages' must look like 1-3,5.")
+        if duplex and copies != 1:
+            raise BadRequest("Virtual duplex requires copies=1.")
+
+        with _state_lock:
+            active = next(
+                (
+                    job["id"]
+                    for job in _duplex_jobs.values()
+                    if job["state"] not in TERMINAL_STATES
+                ),
+                None,
+            )
+        if active:
+            raise Conflict(
+                "A manual duplex job is already in progress. "
+                "Wait for it to finish or cancel it first."
+            )
+
+        if duplex:
+            if queued_jobs():
+                raise Conflict(
+                    "Wait for the print queue to empty before starting "
+                    "a virtual duplex job."
+                )
+            printer = printer_status()
+            if printer["state"] in {"stopped", "unknown"}:
+                raise Conflict("The printer is not ready for a duplex job.")
 
         data = self.read_body()
         declared = self.headers.get("Content-Type", "")
         _, suffix = detect_type(declared, filename, data)
+        if duplex and suffix != ".pdf":
+            raise BadRequest("Virtual duplex currently requires a PDF file.")
 
-        handle, path = tempfile.mkstemp(prefix="print-", suffix=suffix)
+        handle, source = tempfile.mkstemp(prefix="print-", suffix=suffix)
         try:
             with os.fdopen(handle, "wb") as file:
                 file.write(data)
 
-            args = ["lp", "-d", PRINTER_NAME, "-n", str(copies), "-t", filename]
-            for option in DEFAULT_LP_OPTIONS:
-                args.extend(["-o", option])
-            if pages:
-                args.extend(["-o", f"page-ranges={pages}"])
-            args.append(path)
+            if duplex:
+                overrides = {
+                    "frontOrder": calibration_choice(
+                        query,
+                        "frontOrder",
+                        None,
+                        ["ascending", "descending"],
+                    ),
+                    "backOrder": calibration_choice(
+                        query,
+                        "backOrder",
+                        None,
+                        ["ascending", "descending"],
+                    ),
+                    "backRotation": calibration_rotation(
+                        query, "backRotation", None
+                    ),
+                }
+                result = create_duplex_job(
+                    source, filename, pages, duplex, overrides
+                )
+                self.send_json(200, result)
+                return
 
-            output = run_command(args, timeout=60)
-            match = re.search(r"request id is (\S+)", output)
-            job_id = match.group(1) if match else None
-
+            args_title = filename
+            args_pages = pages or None
+            job_id = lp_submit(
+                source,
+                args_title,
+                [f"page-ranges={args_pages}"] if args_pages else None,
+                copies=copies,
+            )
             print(
                 f"print-agent: queued {filename!r} ({copies} copy/copies, "
                 f"pages={pages or 'all'}) as {job_id or 'unknown job'}",
                 flush=True,
             )
-
             self.send_json(
                 200,
                 {
                     "ok": True,
+                    "kind": "cups",
                     "jobId": job_id,
                     "printer": PRINTER_NAME,
                     "filename": filename,
@@ -309,15 +1143,89 @@ class Handler(BaseHTTPRequestHandler):
             )
         finally:
             try:
-                os.unlink(path)
+                os.unlink(source)
             except FileNotFoundError:
                 pass
+
+    def handle_duplex_continue(self):
+        payload = self.read_json()
+        job_id = payload.get("jobId")
+        if not isinstance(job_id, str) or not DUPLEX_JOB_ID_RE.fullmatch(job_id):
+            raise BadRequest("'jobId' must be a valid duplex job ID.")
+
+        with _state_lock:
+            job = _duplex_jobs.get(job_id)
+            if not job:
+                raise BadRequest("That duplex job does not exist.")
+            if job["state"] != "awaiting-reload":
+                raise Conflict("That duplex job is not waiting for reload.")
+            if job.get("expiresAt") and time.time() >= job["expiresAt"]:
+                expire_job(job_id)
+                raise Conflict("That duplex job expired before it was continued.")
+
+            back_pdf = job["backPdf"]
+            title = f"{job['title']} [back]"
+
+        back_job_id = lp_submit(back_pdf, title)
+        with _state_lock:
+            job = _duplex_jobs.get(job_id)
+            if not job or job["state"] != "awaiting-reload":
+                try:
+                    if back_job_id:
+                        run_command(["cancel", back_job_id], timeout=15)
+                except AgentError:
+                    pass
+                raise Conflict("That duplex job is no longer waiting for reload.")
+            job["backJobId"] = back_job_id
+            job["state"] = "printing-back"
+            job["phase"] = "back"
+            job["updatedAt"] = time.time()
+            job["updatedAtEpoch"] = job["updatedAt"]
+            job["expiresAt"] = None
+            job["instructions"] = None
+            job["error"] = None
+            save_job(job)
+            try:
+                resume_printer(job)
+            except AgentError as error:
+                job["error"] = f"could not resume printer: {error}"
+                save_job(job)
+            result = public_job(job)
+
+        start_watcher(job_id)
+        print(
+            f"print-agent: duplex job {job_id} continuing as "
+            f"back={back_job_id}",
+            flush=True,
+        )
+        self.send_json(200, result)
 
     def handle_cancel(self):
         payload = self.read_json()
         job_id = payload.get("jobId")
-        if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+        if not isinstance(job_id, str):
+            raise BadRequest("'jobId' must be a string.")
+
+        if DUPLEX_JOB_ID_RE.fullmatch(job_id):
+            self.send_json(200, cancel_duplex_job(job_id))
+            return
+
+        if not JOB_ID_RE.fullmatch(job_id):
             raise BadRequest("'jobId' must be a valid job ID.")
+
+        with _state_lock:
+            virtual = next(
+                (
+                    job
+                    for job in _duplex_jobs.values()
+                    if job_id
+                    in {job.get("frontJobId"), job.get("backJobId")}
+                ),
+                None,
+            )
+        if virtual:
+            self.send_json(200, cancel_duplex_job(virtual["id"]))
+            return
 
         run_command(["cancel", job_id], timeout=15)
         print(f"print-agent: cancelled {job_id}", flush=True)
@@ -325,11 +1233,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    if DUPLEX_ENABLED:
+        load_jobs()
+        threading.Thread(target=cleanup_loop, daemon=True).start()
+
     server = ThreadingHTTPServer((BIND_ADDRESS, PORT), Handler)
     auth = "token required" if TOKEN else "no token configured"
+    duplex = "virtual duplex enabled" if DUPLEX_ENABLED else "virtual duplex disabled"
     print(
         f"print-agent: listening on {BIND_ADDRESS}:{PORT} ({auth}), "
-        f"printer {PRINTER_NAME}",
+        f"printer {PRINTER_NAME} ({duplex})",
         flush=True,
     )
     try:

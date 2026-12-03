@@ -57,6 +57,14 @@
           ieee-tamu.printing = {
             enable = true;
             deviceUri = "lpd://192.168.1.38/binary_p1";
+            virtualDuplex = {
+              enable = true;
+              frontOrder = "descending";
+              backOrder = "descending";
+              longEdgeBackRotation = 0;
+              shortEdgeBackRotation = 180;
+              calibration = false;
+            };
           };
 
           # Bambu Lab X2D in the officer lounge.

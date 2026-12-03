@@ -12,7 +12,9 @@
       servicePath = [
         pkgs.cups
         pkgs.coreutils
+        pkgs.ghostscript
         pkgs.python3
+        pkgs.qpdf
       ];
     in
     {
@@ -102,6 +104,80 @@
           default = [ "media=Letter" ];
           description = "Default `lp -o` options applied to every job.";
         };
+
+        virtualDuplex = {
+          enable = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = "Enable manual whole-stack virtual duplex.";
+          };
+
+          frontOrder = lib.mkOption {
+            type = lib.types.enum [
+              "ascending"
+              "descending"
+            ];
+            default = "descending";
+            description = "Order of the front-side pages.";
+          };
+
+          backOrder = lib.mkOption {
+            type = lib.types.enum [
+              "ascending"
+              "descending"
+            ];
+            default = "descending";
+            description = "Order of the back-side pages.";
+          };
+
+          longEdgeBackRotation = lib.mkOption {
+            type = lib.types.enum [
+              0
+              180
+            ];
+            default = 0;
+            description = "Back-page rotation for long-edge binding.";
+          };
+
+          shortEdgeBackRotation = lib.mkOption {
+            type = lib.types.enum [
+              0
+              180
+            ];
+            default = 180;
+            description = "Back-page rotation for short-edge binding.";
+          };
+
+          maxPages = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 200;
+            description = "Maximum number of pages accepted for virtual duplex.";
+          };
+
+          reloadTimeoutSeconds = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 900;
+            description = "How long a duplex job waits for the manual reload.";
+          };
+
+          settleSeconds = lib.mkOption {
+            type = lib.types.ints.unsigned;
+            default = 10;
+            description = "Delay after the front pass before prompting for reload.";
+          };
+
+          reloadInstructions = lib.mkOption {
+            type = lib.types.str;
+            default = "Wait until the printed stack stops moving, then take the entire stack out of the output tray. Do not sort, fan, or remove sheets. Flip the whole stack over once about the vertical/long edge, like turning a page, and place it in the main paper tray. Then press Continue.";
+            description = "Instructions shown while waiting for the manual reload.";
+          };
+
+          calibration = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Allow per-request ordering and rotation overrides for calibration.";
+          };
+        };
       };
 
       config = lib.mkIf cfg.enable {
@@ -135,7 +211,10 @@
         users.users.print-agent = {
           isSystemUser = true;
           group = "print-agent";
-          extraGroups = [ "lp" ];
+          extraGroups = [
+            "lp"
+            "lpadmin"
+          ];
           home = "/var/lib/print-agent";
         };
 
@@ -148,6 +227,17 @@
           environment = {
             BIND_ADDRESS = cfg.bindAddress;
             DEFAULT_LP_OPTIONS = lib.concatStringsSep "," cfg.defaultLpOptions;
+            DUPLEX_BACK_ORDER = cfg.virtualDuplex.backOrder;
+            DUPLEX_CALIBRATION = if cfg.virtualDuplex.calibration then "1" else "0";
+            DUPLEX_ENABLED = if cfg.virtualDuplex.enable then "1" else "0";
+            DUPLEX_FRONT_ORDER = cfg.virtualDuplex.frontOrder;
+            DUPLEX_LONG_EDGE_ROTATION = toString cfg.virtualDuplex.longEdgeBackRotation;
+            DUPLEX_MAX_PAGES = toString cfg.virtualDuplex.maxPages;
+            DUPLEX_RELOAD_INSTRUCTIONS = cfg.virtualDuplex.reloadInstructions;
+            DUPLEX_RELOAD_TIMEOUT_SECONDS = toString cfg.virtualDuplex.reloadTimeoutSeconds;
+            DUPLEX_SETTLE_SECONDS = toString cfg.virtualDuplex.settleSeconds;
+            DUPLEX_SHORT_EDGE_ROTATION = toString cfg.virtualDuplex.shortEdgeBackRotation;
+            DUPLEX_STATE_DIR = "/var/lib/print-agent/duplex";
             HOME = "/var/lib/print-agent";
             MAX_COPIES = toString cfg.maxCopies;
             MAX_FILE_BYTES = toString cfg.maxFileBytes;
@@ -161,7 +251,10 @@
             Type = "simple";
             User = "print-agent";
             Group = "print-agent";
-            SupplementaryGroups = [ "lp" ];
+            SupplementaryGroups = [
+              "lp"
+              "lpadmin"
+            ];
             StateDirectory = "print-agent";
             RuntimeDirectory = "print-agent";
             Restart = "always";
