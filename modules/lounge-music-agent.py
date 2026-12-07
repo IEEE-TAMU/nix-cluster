@@ -32,6 +32,10 @@ ALLOWED_HOSTS = [
 ]
 MAX_INPUT_LENGTH = 2048
 MAX_BODY_BYTES = 65536
+SONOBUS_ACTIVITY_FILE = os.environ.get("SONOBUS_ACTIVITY_FILE", "")
+SONOBUS_PAUSE_ON_ACTIVE = os.environ.get("SONOBUS_PAUSE_ON_ACTIVE", "0") == "1"
+SONOBUS_RESUME_DELAY = float(os.environ.get("SONOBUS_RESUME_DELAY", "0") or "0")
+SONOBUS_REJECT_PLAY = os.environ.get("SONOBUS_REJECT_PLAY", "0") == "1"
 
 _request_lock = threading.Lock()
 _request_id = 0
@@ -43,6 +47,10 @@ class MpvError(RuntimeError):
 
 class BadRequest(ValueError):
     """Raised for invalid client input."""
+
+
+class AuxBusy(RuntimeError):
+    """Raised when a laptop audio stream owns the speakers."""
 
 
 def load_token():
@@ -116,6 +124,33 @@ def get_property(name, default=None):
     return default if value is None else value
 
 
+def sonobus_activity():
+    """Return the latest SonoBus receive state written by the activity monitor."""
+    empty = {"active": False, "bytesPerSecond": 0, "lastPacket": None}
+    if not SONOBUS_ACTIVITY_FILE:
+        return empty
+    try:
+        with open(SONOBUS_ACTIVITY_FILE, "r", encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(value, dict):
+        return empty
+    bytes_per_second = value.get("bytesPerSecond")
+    if isinstance(bytes_per_second, bool) or not isinstance(
+        bytes_per_second, (int, float)
+    ):
+        bytes_per_second = 0
+    last_packet = value.get("lastPacket")
+    if isinstance(last_packet, bool) or not isinstance(last_packet, (int, float)):
+        last_packet = None
+    return {
+        "active": bool(value.get("active")),
+        "bytesPerSecond": int(round(bytes_per_second)),
+        "lastPacket": last_packet,
+    }
+
+
 def prune_played():
     """Drop playlist entries before the currently playing one."""
     position = get_property("playlist-pos", -1)
@@ -166,6 +201,7 @@ def status(prune=True):
         "queuePosition": position,
         "queueCount": len(playlist),
         "queue": entries,
+        "sonobus": sonobus_activity(),
     }
 
 
@@ -285,6 +321,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, status())
             else:
                 self.send_json(404, {"ok": False, "error": "not found"})
+        except AuxBusy as error:
+            self.send_json(409, {"ok": False, "error": str(error)})
         except BadRequest as error:
             self.send_json(400, {"ok": False, "error": str(error)})
         except MpvError as error:
@@ -316,6 +354,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if current["queueCount"] >= MAX_QUEUE_LENGTH:
             raise BadRequest(f"The queue is full ({MAX_QUEUE_LENGTH} tracks).")
+
+        if SONOBUS_REJECT_PLAY and sonobus_activity()["active"]:
+            raise AuxBusy(
+                "Laptop audio is streaming over SonoBus; stop the stream before "
+                "queueing music."
+            )
 
         target = resolve_input(value)
         requested_by = body.get("requestedBy")
@@ -453,8 +497,64 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, status())
 
 
+def sonobus_watcher():
+    """Pause mpv for laptop audio and resume after the stream ends."""
+    paused_by_aux = False
+    aux_active = False
+    inactive_since = None
+
+    while True:
+        time.sleep(1)
+        activity = sonobus_activity()
+
+        if activity["active"]:
+            aux_active = True
+            inactive_since = None
+            if not SONOBUS_PAUSE_ON_ACTIVE:
+                continue
+            try:
+                if not bool(get_property("idle-active", True)) and not bool(
+                    get_property("pause", False)
+                ):
+                    mpv_command("set_property", "pause", True)
+                    paused_by_aux = True
+                    print(
+                        "lounge-music-agent: paused mpv while SonoBus is active",
+                        flush=True,
+                    )
+            except MpvError:
+                pass
+            continue
+
+        if aux_active:
+            aux_active = False
+            inactive_since = time.monotonic()
+
+        if (
+            paused_by_aux
+            and SONOBUS_RESUME_DELAY > 0
+            and inactive_since is not None
+            and time.monotonic() - inactive_since >= SONOBUS_RESUME_DELAY
+        ):
+            try:
+                if bool(get_property("pause", False)):
+                    mpv_command("set_property", "pause", False)
+                    print(
+                        "lounge-music-agent: resumed mpv after SonoBus stopped",
+                        flush=True,
+                    )
+            except MpvError:
+                pass
+            paused_by_aux = False
+            inactive_since = None
+
+
 def main():
     server = ThreadingHTTPServer((BIND_ADDRESS, PORT), Handler)
+    watcher = threading.Thread(
+        target=sonobus_watcher, name="sonobus-watcher", daemon=True
+    )
+    watcher.start()
     auth = "token required" if TOKEN else "no token configured"
     print(
         f"lounge-music-agent: listening on {BIND_ADDRESS}:{PORT} ({auth}), "

@@ -82,6 +82,55 @@ Finished tracks are pruned from mpv's playlist on the next control/status call, 
 
 Spotify links are not supported yet. Only YouTube, YouTube Music, SoundCloud, and Bandcamp URLs (plus free-text search) are accepted. YouTube playlists are expanded up to `ieee-tamu.lounge-music.maxQueueLength` entries (25 by default). yt-dlp is pinned to the `visionos` player client because YouTube's default TVHTML5 URLs return 403 for some videos.
 
+### Laptop audio over SonoBus
+
+`ieee-tamu-5B` also runs a headless SonoBus receiver so a laptop can stream
+audio to the lounge speakers. The receiver listens on UDP `43210`, uses the
+group `ieee-tamu-lounge` (password in `hosts/ieee-tamu-5B.nix`), and mutes its
+own input so it only plays audio sent by the laptop. Peer discovery uses the
+public SonoBus server at `aoo.sonobus.net:10998` by default; the server only
+helps peers find each other, and audio is sent directly over UDP.
+
+SonoBus audio is **not encrypted**. Over the public internet, use the WireGuard
+VPN or another encrypted tunnel if the audio is sensitive.
+
+ALSA `dmix` is enabled so SonoBus and mpv can both hold the analog output open.
+The music agent watches the receiver's firewall counters. While audio is
+arriving:
+
+- `GET /status` includes `"sonobus": {"active": true, ...}`.
+- mpv is paused automatically (it resumes after 10 seconds without audio).
+- `POST /play` returns `409` with a message until the stream stops.
+
+Useful commands on the host:
+
+```bash
+systemctl status lounge-sonobus lounge-sonobus-activity
+journalctl -u lounge-sonobus -f
+cat /run/lounge-sonobus/activity.json
+```
+
+On the laptop, configure SonoBus with:
+
+- Group: `ieee-tamu-lounge`
+- Password: the `sonobus.groupPassword` value from `hosts/ieee-tamu-5B.nix`
+- Connection server: `aoo.sonobus.net` (default port `10998`)
+- Optional fixed UDP port: `43211` (the receiver uses `43210`)
+- Input: the audio you want to stream
+- Output: local speakers/headphones if you want to monitor, otherwise any
+  device (the receiver sends no audio back)
+
+To use SonoBus from outside the IEEE LAN, forward **UDP 43210** on
+`ieee-tamu.engr.tamu.edu` to `192.168.1.10:43210`. Keep the external port at
+`43210`; SonoBus advertises that port to its peers. The laptop's own
+firewall/NAT must also allow return UDP traffic; if that is not possible, use
+the WireGuard VPN instead.
+
+The public server is normally sufficient. If it is unavailable, set
+`ieee-tamu.lounge-music.sonobus.localServer.enable = true` to run the bundled
+AOO server on TCP/UDP `10998`, and point `sonobus.server` at that host. The
+local server is disabled by default.
+
 ## Lounge officer presence
 
 An ESP32 with an LM393 light sensor is connected by USB to `ieee-tamu-5B` (CP2102

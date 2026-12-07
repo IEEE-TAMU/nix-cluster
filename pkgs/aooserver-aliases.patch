@@ -1,0 +1,40 @@
+--- a/deps/aoo/lib/src/server.cpp
++++ b/deps/aoo/lib/src/server.cpp
+@@ -7,6 +7,7 @@
+ #include <functional>
+ #include <algorithm>
+ #include <random>
++#include <cstdlib>
+ 
+ #define AOONET_MSG_CLIENT_PING \
+     AOO_MSG_DOMAIN AOONET_MSG_CLIENT AOONET_MSG_PING
+@@ -1238,6 +1239,29 @@
+             // success
+             public_address = ip_address(public_ip, public_port);
+             local_address = ip_address(local_ip, local_port);
++            const char* alias_spec = std::getenv("AOO_ALIASES");
++            if (alias_spec) {
++                const std::string aliases(alias_spec);
++                const std::string prefix = username + "=";
++                size_t pos = 0;
++                while (pos < aliases.size()) {
++                    size_t end = aliases.find(',', pos);
++                    std::string entry = aliases.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
++                    if (entry.rfind(prefix, 0) == 0) {
++                        std::string target = entry.substr(prefix.size());
++                        size_t colon = target.rfind(':');
++                        if (colon != std::string::npos) {
++                            std::string ip = target.substr(0, colon);
++                            int port = std::atoi(target.substr(colon + 1).c_str());
++                            if (!ip.empty() && port > 0) {
++                                public_address = ip_address(ip, port);
++                            }
++                        }
++                    }
++                    if (end == std::string::npos) break;
++                    pos = end + 1;
++                }
++            }
+             user_->endpoint = this;
+ 
+             LOG_VERBOSE("aoo_server: login: "

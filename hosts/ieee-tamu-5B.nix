@@ -27,6 +27,11 @@
           sops.secrets.officer_status_api_key = {
             owner = "lounge-presence";
           };
+          sops.secrets.sonobus_group_password = {
+            owner = "lounge-music";
+            mode = "0400";
+            restartUnits = [ "lounge-sonobus.service" ];
+          };
           ieee-tamu.wifi-ap = {
             enable = true;
             ssid = "IEEE TAMU Lounge";
@@ -51,6 +56,24 @@
             # If mpv picks HDMI instead of the analog jack, set this to the
             # analog output reported by `mpv --audio-device=help`, e.g.:
             # audioDevice = "alsa/hw:CARD=PCH,DEV=0";
+
+            # Laptop audio over SonoBus. The public connection server only
+            # introduces peers; audio is sent directly over UDP 43210.
+            sonobus = {
+              enable = true;
+              group = "ieee-tamu-lounge";
+              groupPasswordFile = config.sops.secrets.sonobus_group_password.path;
+              # Use the lounge router's TAMU-internal address instead of the
+              # outer TAMU NAT address that the public server advertises.
+              server = "ieee-tamu.engr.tamu.edu:10998";
+              localServer = {
+                enable = true;
+                # NAT reflection makes the receiver appear as the LAN address.
+                # Advertise the router's TAMU-facing address and forwarded UDP
+                # port instead so off-LAN clients can reach the audio.
+                aliases."lounge-speakers" = "10.125.185.49:43210";
+              };
+            };
           };
 
           # Brother MFC-7360N in the officer lounge is on the cluster LAN.
