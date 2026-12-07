@@ -105,8 +105,7 @@
           home = "/var/lib/bambu-printer";
         };
 
-        networking.firewall.allowedTCPPorts =
-          lib.optionals cfg.openFirewall [ cfg.port ];
+        networking.firewall.allowedTCPPorts = lib.optionals cfg.openFirewall [ cfg.port ];
 
         systemd.services.bambu-printer-agent = {
           description = "Bambu Lab X2D control API";
